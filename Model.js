@@ -51,3 +51,29 @@ function splitRemaining(ms) {
   var totalMinutes = Math.max(0, Math.ceil(ms / 60000))
   return { hours: Math.floor(totalMinutes / 60), minutes: totalMinutes % 60, total: totalMinutes }
 }
+
+// Clean mode state file (written by bin/clean-mode):
+// "<armed|active> <engageAtMs> <deadlineMs>". Anything else -> null.
+function parseCleanState(text) {
+  var m = /^\s*(armed|active)\s+(\d{10,14})\s+(\d{10,14})\s*$/.exec(String(text || ""))
+  if (!m) return null
+  var engageAt = parseInt(m[2], 10)
+  var deadline = parseInt(m[3], 10)
+  if (deadline <= engageAt) return null
+  return { phase: m[1], engageAt: engageAt, deadline: deadline }
+}
+
+var CLEAN_MIN_SECONDS = 10
+var CLEAN_MAX_SECONDS = 600
+
+// Clamp a clean-mode duration to 10..600 seconds; junk falls back to 60.
+function cleanSeconds(value) {
+  var n = parseInt(String(value === undefined || value === null ? "" : value), 10)
+  if (!isFinite(n) || String(n) !== String(value).trim()) return 60
+  return Math.min(CLEAN_MAX_SECONDS, Math.max(CLEAN_MIN_SECONDS, n))
+}
+
+// Whole seconds left until targetMs, rounded up, never negative.
+function secondsLeft(targetMs, nowMs) {
+  return Math.max(0, Math.ceil((targetMs - nowMs) / 1000))
+}

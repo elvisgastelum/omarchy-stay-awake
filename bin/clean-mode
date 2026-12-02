@@ -1,0 +1,167 @@
+#!/bin/bash
+# Clean mode: turn the keyboard off and the screen dark for a set time, so the
+# laptop can be wiped down without typing or clicking anything.
+#
+#   clean-mode start [seconds]   count down 3 s, then clean for <seconds>
+#                                (default: the widget's cleanSeconds, else 60)
+#   clean-mode stop              end it now and put everything back
+#   clean-mode status            print the state line, exit 1 when off
+#
+# This runs outside the shell on purpose. `start` leaves a watchdog behind that
+# ends clean mode at the deadline even if the shell reloads or crashes, so the
+# keyboard always comes back.
+set -uo pipefail
+
+PLUGIN_ID="elvisgastelum.stay-awake"
+RUN_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}/$PLUGIN_ID"
+STATE="$RUN_DIR/clean"            # "<armed|active> <engageAtMs> <deadlineMs>"
+RESTORE="$RUN_DIR/clean-restore"  # what to undo, one "<key> <value>" per line
+LOCK="$RUN_DIR/clean.lock"
+IDLE_FLAG="$HOME/.local/state/omarchy/indicators/stay-awake"
+SHELL_JSON="$HOME/.config/omarchy/shell.json"
+
+DEFAULT_SECONDS=60
+MIN_SECONDS=10
+MAX_SECONDS=600
+DELAY_SECONDS=3
+
+mkdir -p "$RUN_DIR"
+exec {lock_fd}>"$LOCK"
+
+now_ms() { date +%s%3N; }
+lock() { flock "$lock_fd"; }
+unlock() { flock -u "$lock_fd"; }
+
+clamp_seconds() {
+  local s=$1
+  [[ $s =~ ^[0-9]{1,5}$ ]] || s=$DEFAULT_SECONDS
+  s=$((10#$s))
+  ((s < MIN_SECONDS)) && s=$MIN_SECONDS
+  ((s > MAX_SECONDS)) && s=$MAX_SECONDS
+  echo "$s"
+}
+
+configured_seconds() {
+  jq -r --arg id "$PLUGIN_ID" \
+    '[.bar.layout[]?[]? | objects | select(.id == $id) | .cleanSeconds | numbers][0] // empty' \
+    "$SHELL_JSON" 2>/dev/null
+}
+
+# Every physical keyboard Hyprland knows, the power key included (on a MacBook
+# it sits in the keyboard's top row). Input-method virtual keyboards and the
+# headphone-jack switch are left alone.
+keyboards() {
+  hyprctl devices -j 2>/dev/null |
+    jq -r '.keyboards[]?.name | strings | select(test("virtual|headphone|jack"; "i") | not)'
+}
+
+set_device() {
+  local name=$1 enabled=$2 quoted
+  [[ -n $name && $name != *[[:cntrl:]]* ]] || return 1
+  quoted=${name//\\/\\\\}
+  quoted=${quoted//\"/\\\"}
+  hyprctl eval "hl.device({ name = \"$quoted\", enabled = $enabled })" >/dev/null 2>&1
+}
+
+engage() {
+  local name device level
+  : >"$RESTORE"
+
+  if [[ ! -f $IDLE_FLAG ]]; then
+    omarchy-toggle-idle stay-awake >/dev/null 2>&1 && echo "idle 1" >>"$RESTORE"
+  fi
+
+  while IFS= read -r name; do
+    set_device "$name" false && printf 'keyboard %s\n' "$name" >>"$RESTORE"
+  done < <(keyboards)
+
+  device=$(omarchy-hw-display 2>/dev/null)
+  level=$(brightnessctl -d "$device" get 2>/dev/null)
+  if [[ -n $device && $level =~ ^[0-9]+$ ]]; then
+    printf 'backlight %s %s\n' "$level" "$device" >>"$RESTORE"
+    brightnessctl -q -d "$device" set 0
+  fi
+
+  omarchy-brightness-keyboard --no-osd off >/dev/null 2>&1 && echo "kbdlight 1" >>"$RESTORE"
+}
+
+# Undo exactly what engage recorded. Never evaluates the file's contents.
+restore() {
+  local key rest level device
+  [[ -f $RESTORE ]] || return 0
+  while IFS=' ' read -r key rest; do
+    case $key in
+      keyboard) set_device "$rest" true ;;
+      backlight)
+        level=${rest%% *}
+        device=${rest#* }
+        [[ $level =~ ^[0-9]+$ ]] && brightnessctl -q -d "$device" set "$level"
+        ;;
+      kbdlight) omarchy-brightness-keyboard --no-osd restore >/dev/null 2>&1 ;;
+      idle) omarchy-toggle-idle allow-idle >/dev/null 2>&1 ;;
+    esac
+  done <"$RESTORE"
+  rm -f "$RESTORE"
+}
+
+read_state() {
+  local phase engage deadline
+  [[ -f $STATE ]] || return 1
+  read -r phase engage deadline <"$STATE" || return 1
+  [[ $phase =~ ^(armed|active)$ && $engage =~ ^[0-9]{10,14}$ && $deadline =~ ^[0-9]{10,14}$ ]] || return 1
+  echo "$phase $engage $deadline"
+}
+
+# Sleep until the epoch-ms target, or until clean mode has been stopped.
+wait_until() {
+  while [[ -f $STATE ]] && (($(now_ms) < $1)); do sleep 0.25; done
+  [[ -f $STATE ]]
+}
+
+watch() {
+  local phase engage deadline
+  read -r phase engage deadline < <(read_state) || exit 0
+
+  wait_until "$engage" || exit 0
+  lock
+  if read_state >/dev/null; then
+    engage
+    printf 'active %s %s\n' "$engage" "$deadline" >"$STATE"
+  fi
+  unlock
+
+  wait_until "$deadline" || exit 0
+  stop
+}
+
+start() {
+  local seconds engage
+  seconds=$(clamp_seconds "${1:-$(configured_seconds)}")
+  lock
+  if read_state >/dev/null; then
+    unlock
+    return 0
+  fi
+  engage=$(($(now_ms) + DELAY_SECONDS * 1000))
+  printf 'armed %s %s\n' "$engage" "$((engage + seconds * 1000))" >"$STATE"
+  unlock
+  setsid -f "$0" _watch </dev/null >/dev/null 2>&1
+}
+
+stop() {
+  lock
+  restore
+  rm -f "$STATE"
+  unlock
+}
+
+case "${1:-}" in
+  start) start "${2:-}" ;;
+  stop | cancel) stop ;;
+  status) read_state ;;
+  _watch) watch ;;
+  *)
+    echo "Usage: clean-mode start [seconds] | stop | status" >&2
+    exit 1
+    ;;
+esac

@@ -2,19 +2,27 @@
   "schemaVersion": 1,
   "id": "elvisgastelum.stay-awake",
   "name": "Stay Awake",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Elvis Gastelum",
   "license": "MIT",
-  "description": "A mug in the bar that keeps the system awake (no screensaver, no idle lock): left-click toggles it, right-click cycles timed presets with a countdown",
-  "kinds": ["bar-widget"],
-  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "description": "A mug that keeps the system awake, plus a clean mode that turns the keyboard off and the screen dark while you wipe the laptop. Both live in one tabbed panel; the icon shows only while one is on.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
   "barWidget": {
     "displayName": "Stay Awake",
-    "description": "Keep the system awake indefinitely or for a set time",
+    "description": "Stay awake on a timer, or clean the laptop with the keyboard off",
     "category": "System",
     "allowMultiple": false,
-    "defaultSection": "centerEnd",
-    "defaults": { "presets": "30,60,120", "showCountdown": true },
+    "defaultSection": "centerBegin",
+    "defaults": {
+      "presets": "30,60,120",
+      "showCountdown": true,
+      "cleanSeconds": 60
+    },
     "schema": [
       {
         "key": "presets",
@@ -29,6 +37,16 @@
         "label": "Show countdown",
         "defaultValue": true,
         "description": "Show the time left next to the mug while a timed preset runs."
+      },
+      {
+        "key": "cleanSeconds",
+        "type": "integer",
+        "label": "Clean mode length (seconds)",
+        "min": 10,
+        "max": 600,
+        "step": 10,
+        "defaultValue": 60,
+        "description": "How long clean mode keeps the keyboard off before it ends by itself."
       }
     ]
   }

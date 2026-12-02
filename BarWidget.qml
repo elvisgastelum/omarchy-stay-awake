@@ -6,17 +6,23 @@ import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
-// A mug that keeps the system awake. Bar widgets do not get Omarchy's
-// first-party services, so it goes through the public interface instead:
-// `omarchy toggle idle` to change state, and the state file the idle service
-// itself watches to read it. That keeps it in step with the built-in
-// indicator. A timed preset adds a deadline, kept in a state file of its own
-// so a shell reload does not lose it.
+// A mug that keeps the system awake, plus clean mode (keyboard off, screen
+// dark) in the same dropdown. The icon only shows while one of them is on;
+// the Omarchy menu entries start them when it is hidden.
+//
+// Bar widgets do not get Omarchy's first-party services, so stay-awake goes
+// through the public interface: `omarchy toggle idle` to change state, and the
+// flag file the idle service itself watches to read it. A timed preset adds a
+// deadline in a state file of its own so a shell reload does not lose it.
+// Clean mode runs in bin/clean-mode, outside the shell, so its watchdog brings
+// the keyboard back even if the shell dies; this widget only watches its state
+// file and draws the overlay.
 BarWidget {
   id: root
   moduleName: "elvisgastelum.stay-awake"
 
-  readonly property string icon: "\uef59"
+  readonly property string mugIcon: ""
+  readonly property string broomIcon: "󰃢"
   readonly property string indicatorDir: Quickshell.env("HOME") + "/.local/state/omarchy/indicators"
   property bool serviceReady: false
   property bool stayAwake: false
@@ -26,6 +32,7 @@ BarWidget {
     var v = setting("showCountdown", true)
     return v !== false && v !== "false"
   }
+  readonly property int cleanSeconds: Model.cleanSeconds(setting("cleanSeconds", 60))
 
   readonly property string stateDir: Quickshell.env("HOME") + "/.local/state/omarchy/elvisgastelum.stay-awake"
   property var timer: null          // { deadline: epochMs, minutes: preset } or null
@@ -35,6 +42,32 @@ BarWidget {
   readonly property bool timed: stayAwake && timer !== null
   readonly property var remaining: Model.splitRemaining(timed ? timer.deadline - now : 0)
   readonly property int nextMinutes: Model.nextPreset(presets, timed ? timer.minutes : 0)
+
+  readonly property string runDir: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/elvisgastelum.stay-awake"
+  readonly property string cleanHelper: String(Qt.resolvedUrl("bin/clean-mode")).replace(/^file:\/\//, "")
+  property var cleanState: null     // { phase, engageAt, deadline } or null
+  readonly property bool cleanActive: cleanState !== null
+
+  // Shape contract for shell summon/hide/toggle routing.
+  readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
+  readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
+  function open() { if (panelLoader.item) panelLoader.item.open() }
+  function close() { if (panelLoader.item) panelLoader.item.close() }
+  function togglePanel() { if (panelLoader.item) panelLoader.item.toggle() }
+  function closeForPopoutSwitch() { if (panelLoader.item) panelLoader.item.closeForPopoutSwitch() }
+
+  // Peeks in, dimmed, while the pointer is on the bar, the same way the
+  // built-in indicators (reminder, screen recording) reveal their inactive
+  // icons, so it stays discoverable while off. A panel that asks the bar to
+  // hold the peek closed (the clock's) hides it again.
+  readonly property bool revealed: bar !== null && bar.centerSectionRevealHeld === true
+    && bar.centerHoverRevealSuppressed !== true
+
+  // Stays on the bar while the panel is open, so turning stay-awake off from
+  // the panel does not pull the panel's anchor away.
+  visible: stayAwake || cleanActive || opened || revealed
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -104,17 +137,49 @@ BarWidget {
     if (root.timer.deadline <= root.now) allowIdle()
   }
 
+  function runClean(args) {
+    var p = cleanProc.createObject(root, { command: ["bash", root.cleanHelper].concat(args) })
+    p.running = true
+  }
+
+  function startCleanMode(seconds) {
+    runClean(["start", String(Model.cleanSeconds(seconds))])
+  }
+
+  function stopCleanMode() {
+    runClean(["stop"])
+  }
+
+  // One bar per monitor means one widget per monitor; only the first draws
+  // the overlay (it already covers every screen). If the bar cannot say which
+  // one that is, every instance draws it, which still works.
+  function isOverlayOwner() {
+    var items = root.bar && typeof root.bar.moduleWidgets === "function" ? root.bar.moduleWidgets(root.moduleName) : []
+    var index = items ? Array.prototype.indexOf.call(items, root) : -1
+    return index <= 0
+  }
+
+  function injectPanel() {
+    var target = panelLoader.item
+    if (!target) return
+    target.bar = root.bar
+    target.settings = root.settings
+    target.anchorItem = button
+    target.hostWidget = root
+    target.strings = strings
+  }
+
   onServiceReadyChanged: reconcile()
   onStayAwakeChanged: reconcile()
   onStateLoadedChanged: reconcile()
+  onBarChanged: injectPanel()
+  onSettingsChanged: injectPanel()
   Component.onCompleted: probe()
-
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
 
   Process {
     running: true
-    command: ["mkdir", "-p", root.stateDir, root.indicatorDir]
+    command: ["mkdir", "-p", root.stateDir, root.indicatorDir, root.runDir]
+    onExited: cleanFile.reload()
   }
 
   Process {
@@ -173,22 +238,85 @@ BarWidget {
     }
   }
 
+  // ---- Clean mode ----
+
+  Component {
+    id: cleanProc
+    Process {
+      onExited: {
+        cleanFile.reload()
+        destroy()
+      }
+    }
+  }
+
+  FileView {
+    path: root.runDir
+    printErrors: false
+    watchChanges: true
+    onFileChanged: cleanFile.reload()
+  }
+
+  FileView {
+    id: cleanFile
+    path: root.runDir + "/clean"
+    printErrors: false
+    watchChanges: true
+    onFileChanged: reload()
+    onLoaded: root.cleanState = Model.parseCleanState(text())
+    onLoadFailed: function() { root.cleanState = null }
+  }
+
+  // Backstop for missed directory events: quick while clean mode runs (the
+  // phase flips from armed to active), slow otherwise so a menu start still
+  // shows up.
+  Timer {
+    interval: root.cleanActive ? 500 : 2000
+    running: true
+    repeat: true
+    onTriggered: cleanFile.reload()
+  }
+
+  Loader {
+    id: overlayLoader
+    active: root.cleanActive && root.isOverlayOwner()
+    source: Qt.resolvedUrl("CleanOverlay.qml")
+    onLoaded: {
+      item.strings = strings
+      item.fontFamily = Qt.binding(function() { return root.bar ? root.bar.fontFamily : Style.font.family })
+      item.cleanState = Qt.binding(function() { return root.cleanState })
+      item.stopRequested.connect(root.stopCleanMode)
+    }
+  }
+
+  Loader {
+    id: panelLoader
+    active: true
+    source: Qt.resolvedUrl("Panel.qml")
+    visible: false
+    onLoaded: {
+      root.injectPanel()
+      Qt.callLater(root.injectPanel)
+    }
+  }
+
   WidgetButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.timed && root.showCountdown && !root.vertical
-      ? root.icon + " " + root.countdownText() : root.icon
-    fontSize: root.vertical || !root.timed ? Style.bar.iconFont : Style.font.body
-    active: root.stayAwake
-    dimmed: !root.stayAwake
+    text: root.cleanActive ? root.broomIcon
+      : root.timed && root.showCountdown && !root.vertical ? root.mugIcon + " " + root.countdownText()
+      : root.mugIcon
+    fontSize: root.vertical || !root.timed || root.cleanActive ? Style.bar.iconFont : Style.font.body
+    active: root.stayAwake || root.cleanActive
+    dimmed: !root.stayAwake && !root.cleanActive
     tooltipText: root.timed
         ? strings.t("tooltip.timed").arg(root.durationText(root.remaining.total))
             .arg(root.nextMinutes > 0 ? strings.t("tooltip.next").arg(root.durationText(root.nextMinutes)) : strings.t("tooltip.nextOff"))
         : strings.t(root.stayAwake ? "tooltip.on" : "tooltip.off").arg(root.durationText(root.presets[0]))
     onPressed: function(b) {
       if (b === Qt.RightButton) root.cyclePreset()
-      else if (b === Qt.LeftButton) root.toggle()
+      else if (b === Qt.LeftButton) root.togglePanel()
     }
   }
 }

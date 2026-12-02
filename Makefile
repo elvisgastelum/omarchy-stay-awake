@@ -25,6 +25,8 @@ disable: ## Take the widget off the bar
 
 test: ## Run the model tests and check the JSON files parse
 	node tests/model.test.mjs
+	node tests/clean.test.mjs
+	bash -n bin/clean-mode
 	@for f in manifest.json i18n/*.json; do jq empty "$$f" || exit 1; done
 	@echo "json ok"
 
